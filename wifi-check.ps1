@@ -281,8 +281,9 @@ if ($typ -eq 'LAN' -and $iface) {
     }
     if ($pingRouter -and $pingRouter.VerlustPct -gt 0) { $hinweise.Add("Paketverlust zum Router per Kabel ($($pingRouter.VerlustPct)%) -> Kabel, Stecker oder Switch pruefen.") }
     if ($pingRouter -and $pingRouter.AvgMs -gt 3) { $hinweise.Add("Router-Ping per Kabel ungewoehnlich hoch ($($pingRouter.AvgMs) ms, normal < 2 ms) -> Router ausgelastet oder Energiespar-Einstellung (EEE/Green Ethernet) am Adapter.") }
-    $eee = @($adapter | Where-Object { $_.DisplayName -match 'EEE|Energy.?Efficient|Green|Energieeffiz' -and $_.DisplayValue -match 'Ein|Enabled|On|Aktiv' })
-    if ($eee.Count -gt 0) { $hinweise.Add("Energiesparfunktion aktiv ($($eee[0].DisplayName)) -> bei Latenz-Spitzen deaktivieren.") }
+    # Exakter Vergleich, sonst passt 'Deaktiviert' auf 'aktiv'.
+    $saving = @($adapter | Where-Object { $_.DisplayName -match 'EEE|Energy.?Efficient|Green|Energieeffiz|Power Saving|Energiespar' -and $_.DisplayValue -match '^\s*(Ein|An|Enabled|On|Aktiviert)\s*$' })
+    foreach ($e in $saving) { $hinweise.Add("Energiesparfunktion aktiv: '$($e.DisplayName)' -> fuer stabilere Latenz deaktivieren.") }
 }
 
 if ($typ -eq 'WLAN' -and $iface -and $iface.Kanal) {
