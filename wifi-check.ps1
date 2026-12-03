@@ -98,12 +98,38 @@ function Get-NearbyNetworks {
     return $list
 }
 
-function Get-Gateway {
+function Get-ActiveConnection {
+    # Ermittelt den Adapter, ueber den der Internetverkehr tatsaechlich laeuft.
     try {
-        $r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
-             Sort-Object RouteMetric | Select-Object -First 1
-        return $r.NextHop
+        $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop
     } catch { return $null }
+    $best = $null; $bestMetric = [int]::MaxValue
+    foreach ($r in $routes) {
+        $ad = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue
+        if (-not $ad -or $ad.Status -ne 'Up') { continue }
+        $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        $m = [int]$r.RouteMetric + [int]$ipif.InterfaceMetric
+        if ($m -lt $bestMetric) {
+            $bestMetric = $m
+            $isWifi = ($ad.NdisPhysicalMedium -eq 9) -or ($ad.InterfaceDescription -match 'Wi-?Fi|Wireless|WLAN|802\.11')
+            $isEth  = (-not $isWifi) -and (($ad.NdisPhysicalMedium -eq 14) -or ($ad.InterfaceDescription -match 'Ethernet|GbE|Gigabit|LAN|Realtek|Intel.*I2\d\d'))
+            $typ = if ($isWifi) { 'WLAN' } elseif ($isEth) { 'LAN' } else { 'Andere' }
+            $best = [pscustomobject]@{ Gateway = $r.NextHop; Adapter = $ad; Typ = $typ }
+        }
+    }
+    return $best
+}
+
+function Get-EthernetInfo($ad) {
+    [pscustomobject]@{
+        Typ          = 'LAN'
+        Adapter      = $ad.Name
+        Beschreibung = $ad.InterfaceDescription
+        LinkMbit     = [math]::Round([double]$ad.ReceiveLinkSpeed / 1e6)
+        Duplex       = if ($ad.FullDuplex) { 'Voll' } else { 'Halb' }
+        MAC          = $ad.MacAddress
+        Treiber      = $ad.DriverVersionString
+    }
 }
 
 function Measure-Ping {
@@ -157,15 +183,17 @@ function Measure-Upload([int]$MB) {
     return [math]::Round(($payload.Length * 8 / 1e6) / $sw.Elapsed.TotalSeconds, 1)
 }
 
-function Get-AdapterSettings {
+function Get-AdapterSettings($ad, [string]$typ) {
     # Zeigt relevante erweiterte Treiber-Einstellungen (nur lesen).
+    if (-not $ad) { return @() }
+    $pattern = if ($typ -eq 'WLAN') {
+        'Band|Roam|Energie|Power|MIMO|Kanalbreite|Channel Width|Bandwidth|802\.11|Wireless Mode|Throughput|Durchsatz'
+    } else {
+        'Speed|Duplex|Geschwindigkeit|Energie|Energy|Power|Green|EEE|Flow|Fluss|Interrupt|Jumbo|Offload'
+    }
     try {
-        $wifi = Get-NetAdapter -Physical -ErrorAction Stop |
-                Where-Object { $_.NdisPhysicalMedium -eq 9 -or $_.InterfaceDescription -match 'Wi-?Fi|Wireless|WLAN|802\.11' } |
-                Select-Object -First 1
-        if (-not $wifi) { return @() }
-        Get-NetAdapterAdvancedProperty -Name $wifi.Name -ErrorAction Stop |
-            Where-Object { $_.DisplayName -match 'Band|Roam|Energie|Power|MIMO|Kanalbreite|Channel Width|Bandwidth|802\.11|Wireless Mode|Throughput|Durchsatz' } |
+        Get-NetAdapterAdvancedProperty -Name $ad.Name -ErrorAction Stop |
+            Where-Object { $_.DisplayName -match $pattern } |
             Select-Object DisplayName, DisplayValue, RegistryKeyword
     } catch { return @() }
 }
@@ -180,10 +208,11 @@ if ($Compare) {
         [pscustomobject]@{
             Label        = $r.Label
             Zeit         = $r.Zeit
+            Typ          = if ($r.Typ) { $r.Typ } else { 'WLAN' }
             Band         = $r.Verbindung.Band
             Kanal        = $r.Verbindung.Kanal
             'Signal%'    = $r.Verbindung.SignalPct
-            'Link Mbit'  = $r.Verbindung.EmpfangMbit
+            'Link Mbit'  = if ($r.Verbindung.LinkMbit) { $r.Verbindung.LinkMbit } else { $r.Verbindung.EmpfangMbit }
             'Router ms'  = $r.PingRouter.AvgMs
             'Router Jit' = $r.PingRouter.JitterMs
             'Router Verl%' = $r.PingRouter.VerlustPct
@@ -202,16 +231,26 @@ if ($Compare) {
 
 # ---------------------------------------------------------------- Messung
 
-Write-Host "== WLAN-Diagnose: $Label ==" -ForegroundColor Cyan
+$conn = Get-ActiveConnection
+$typ = if ($conn) { $conn.Typ } else { 'Unbekannt' }
+$gateway = if ($conn) { $conn.Gateway } else { $null }
 
-$iface = Get-WifiInterface
-if (-not $iface -or -not $iface.SSID) {
-    Write-Warning "Keine aktive WLAN-Verbindung gefunden. Bist du per WLAN verbunden?"
+Write-Host "== Netzwerk-Diagnose ($typ): $Label ==" -ForegroundColor Cyan
+
+$iface = $null
+if ($typ -eq 'WLAN') {
+    $iface = Get-WifiInterface
+    if ($iface) { $iface | Add-Member -NotePropertyName Typ -NotePropertyValue 'WLAN' }
+} elseif ($typ -eq 'LAN') {
+    $iface = Get-EthernetInfo $conn.Adapter
+} else {
+    Write-Warning "Aktive Verbindung ist weder LAN noch WLAN erkennbar (evtl. VPN). Adapter: $($conn.Adapter.InterfaceDescription)"
 }
 $iface | Format-List | Out-String | Write-Host
 
+# WLAN-Umgebung wird auch im LAN-Modus gescannt (falls ein WLAN-Adapter vorhanden ist),
+# damit man den besten Kanal fuer den Router waehlen kann.
 $nearby = Get-NearbyNetworks
-$gateway = Get-Gateway
 
 Write-Host "Ping zum Router ($gateway) ..." -ForegroundColor Cyan
 $pingRouter = if ($gateway) { Measure-Ping $gateway $PingCount } else { $null }
@@ -226,12 +265,27 @@ if (-not $SkipSpeed) {
     catch { Write-Warning "Upload-Test fehlgeschlagen: $($_.Exception.Message)" }
 }
 
-$adapter = Get-AdapterSettings
+$adapter = if ($conn) { Get-AdapterSettings $conn.Adapter $typ } else { @() }
 
 # ---------------------------------------------------------------- Auswertung
 
 $hinweise = New-Object System.Collections.Generic.List[string]
-if ($iface -and $iface.Kanal) {
+
+if ($typ -eq 'LAN' -and $iface) {
+    if ($iface.LinkMbit -le 100) {
+        $hinweise.Add("LAN-Link nur $($iface.LinkMbit) Mbit/s -> Kabel (mind. Cat5e/Cat6, nicht beschaedigt) und Router-Port pruefen; Gigabit sollte moeglich sein.")
+    }
+    if ($iface.Duplex -eq 'Halb') { $hinweise.Add("LAN laeuft im Halbduplex -> Kabel/Port defekt oder Geschwindigkeit falsch fest eingestellt (auf 'Automatisch' stellen).") }
+    if ($down -and $iface.LinkMbit -and $down -gt 0.8 * $iface.LinkMbit) {
+        $hinweise.Add("Download ($down Mbit/s) nahe an der LAN-Linkrate ($($iface.LinkMbit) Mbit/s) -> der LAN-Link ist der Engpass.")
+    }
+    if ($pingRouter -and $pingRouter.VerlustPct -gt 0) { $hinweise.Add("Paketverlust zum Router per Kabel ($($pingRouter.VerlustPct)%) -> Kabel, Stecker oder Switch pruefen.") }
+    if ($pingRouter -and $pingRouter.AvgMs -gt 3) { $hinweise.Add("Router-Ping per Kabel ungewoehnlich hoch ($($pingRouter.AvgMs) ms, normal < 2 ms) -> Router ausgelastet oder Energiespar-Einstellung (EEE/Green Ethernet) am Adapter.") }
+    $eee = @($adapter | Where-Object { $_.DisplayName -match 'EEE|Energy.?Efficient|Green|Energieeffiz' -and $_.DisplayValue -match 'Ein|Enabled|On|Aktiv' })
+    if ($eee.Count -gt 0) { $hinweise.Add("Energiesparfunktion aktiv ($($eee[0].DisplayName)) -> bei Latenz-Spitzen deaktivieren.") }
+}
+
+if ($typ -eq 'WLAN' -and $iface -and $iface.Kanal) {
     $sameChannel = @($nearby | Where-Object { $_.Kanal -eq $iface.Kanal -and $_.BSSID -ne $iface.BSSID })
     if ($sameChannel.Count -ge 2) {
         $hinweise.Add("$($sameChannel.Count) fremde Netze auf deinem Kanal $($iface.Kanal) -> anderen Kanal waehlen.")
@@ -241,28 +295,37 @@ if ($iface -and $iface.Kanal) {
         $five = @($nearby | Where-Object { $_.SSID -eq $iface.SSID -and $_.Kanal -gt 14 })
         if ($five.Count -gt 0) { $hinweise.Add("Du bist im 2,4-GHz-Band, obwohl dein Netz auch 5 GHz anbietet -> 5 GHz bevorzugen.") }
         else { $hinweise.Add("Du nutzt 2,4 GHz. Falls dein Router 5 GHz kann: aktivieren und bevorzugen.") }
-
-        $counts = @{}
-        foreach ($c in 1, 6, 11) { $counts[$c] = @($nearby | Where-Object { $_.Kanal -ge ($c - 2) -and $_.Kanal -le ($c + 2) -and $_.SSID -ne $iface.SSID }).Count }
-        $best = ($counts.GetEnumerator() | Sort-Object Value | Select-Object -First 1).Key
-        $hinweise.Add("Am wenigsten belegter 2,4-GHz-Kanal in der Umgebung: $best (Belegung 1/6/11: $($counts[1])/$($counts[6])/$($counts[11])).")
+    }
+    if ($iface.SignalPct -and $iface.SignalPct -lt 60) {
+        $hinweise.Add("Signal nur $($iface.SignalPct)% -> Router umstellen, naeher ran, oder Mesh/Access Point.")
+    }
+    if ($pingRouter -and $pingRouter.VerlustPct -gt 1) { $hinweise.Add("Paketverlust zum Router ($($pingRouter.VerlustPct)%) -> Funkproblem (Stoerung/Entfernung).") }
+    if ($pingRouter -and $pingRouter.JitterMs -gt 10) { $hinweise.Add("Hoher Jitter zum Router ($($pingRouter.JitterMs) ms) -> ueberfuellter Kanal oder Energiesparmodus des Adapters.") }
+    if ($iface.EmpfangMbit -and $down -and $down -gt 0.7 * $iface.EmpfangMbit) {
+        $hinweise.Add("Download nahe an der WLAN-Linkrate -> WLAN ist der Engpass.")
     }
 }
-if ($iface -and $iface.SignalPct -and $iface.SignalPct -lt 60) {
-    $hinweise.Add("Signal nur $($iface.SignalPct)% -> Router umstellen, naeher ran, oder Mesh/Access Point.")
-}
-if ($pingRouter -and $pingRouter.VerlustPct -gt 1) { $hinweise.Add("Paketverlust zum Router ($($pingRouter.VerlustPct)%) -> Funkproblem (Stoerung/Entfernung).") }
-if ($pingRouter -and $pingRouter.JitterMs -gt 10) { $hinweise.Add("Hoher Jitter zum Router ($($pingRouter.JitterMs) ms) -> ueberfuellter Kanal oder Energiesparmodus des Adapters.") }
+
 if ($pingRouter -and $pingInet -and $pingRouter.VerlustPct -le 1 -and $pingInet.VerlustPct -gt 2) {
-    $hinweise.Add("WLAN ok, aber Verluste ins Internet -> eher Problem beim Anschluss/Provider.")
+    $hinweise.Add("Heimnetz ok, aber Verluste ins Internet ($($pingInet.VerlustPct)%) -> eher Problem beim Anschluss/Provider.")
 }
-if ($iface -and $iface.EmpfangMbit -and $down -and $down -gt 0.7 * $iface.EmpfangMbit) {
-    $hinweise.Add("Download nahe an der WLAN-Linkrate -> WLAN ist der Engpass.")
+if ($pingInet -and $pingRouter -and $pingInet.AvgMs -and $pingRouter.AvgMs -and ($pingInet.AvgMs - $pingRouter.AvgMs) -gt 40) {
+    $hinweise.Add("Hohe Latenz hinter dem Router ($($pingInet.AvgMs) ms ins Internet) -> Leitung/Provider oder Router-Auslastung (z. B. laufende Uploads).")
+}
+
+# Kanal-Empfehlung fuer das Router-WLAN (gilt auch, wenn du gerade per LAN misst)
+if ($nearby.Count -gt 0) {
+    $ownSsid = if ($typ -eq 'WLAN' -and $iface) { $iface.SSID } else { $null }
+    $counts = @{}
+    foreach ($c in 1, 6, 11) { $counts[$c] = @($nearby | Where-Object { $_.Kanal -ge ($c - 2) -and $_.Kanal -le ($c + 2) -and $_.SSID -ne $ownSsid }).Count }
+    $bestCh = ($counts.GetEnumerator() | Sort-Object Value | Select-Object -First 1).Key
+    $hinweise.Add("WLAN-Router: am wenigsten belegter 2,4-GHz-Kanal ist $bestCh (Belegung 1/6/11: $($counts[1])/$($counts[6])/$($counts[11])).")
 }
 
 $result = [pscustomobject]@{
     Label         = $Label
     Zeit          = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+    Typ           = $typ
     Verbindung    = $iface
     Gateway       = $gateway
     PingRouter    = $pingRouter
@@ -284,6 +347,8 @@ Write-Host "`n== Ergebnis ==" -ForegroundColor Green
 Write-Host "`nNachbarnetze nach Kanal:" -ForegroundColor Green
 $nearby | Group-Object Kanal | Sort-Object { [int]$_.Name } |
     ForEach-Object { "  Kanal {0,-4} {1,2} Netz(e)" -f $_.Name, $_.Count } | Write-Host
+
+if ($nearby.Count -eq 0) { Write-Host "  (keine WLAN-Netze gefunden - kein WLAN-Adapter oder Standortzugriff aus)" }
 
 if ($adapter) {
     Write-Host "`nRelevante Adapter-Einstellungen:" -ForegroundColor Green

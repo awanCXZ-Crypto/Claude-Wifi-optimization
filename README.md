@@ -1,6 +1,8 @@
 # WLAN-Optimierung
 
-`wifi-check.ps1` misst deine WLAN-Verbindung unter Windows und vergleicht Messungen vor/nach Änderungen.
+`wifi-check.ps1` misst deine Netzwerkverbindung unter Windows und vergleicht Messungen vor/nach Änderungen.
+Es erkennt automatisch, ob du per **LAN-Kabel** oder **WLAN** verbunden bist, und testet passend dazu
+(LAN: Linkgeschwindigkeit, Duplex, Energiespar-Einstellungen; WLAN: Band, Kanal, Signal).
 
 ## Benutzung (PowerShell im Repo-Ordner)
 
