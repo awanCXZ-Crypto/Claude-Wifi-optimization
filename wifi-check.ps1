@@ -21,10 +21,15 @@ param(
     [int]$DownloadMB = 25,
     [int]$UploadMB = 10,
     [switch]$SkipSpeed,
-    [string]$ResultDir = (Join-Path $PSScriptRoot "results")
+    [string]$ResultDir
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $ResultDir) {
+    # In Windows PowerShell 5.1 ist $PSScriptRoot in Parameter-Standardwerten leer.
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
+    $ResultDir = Join-Path $scriptDir "results"
+}
 $ProgressPreference = "SilentlyContinue"
 
 # ---------------------------------------------------------------- Hilfsfunktionen
